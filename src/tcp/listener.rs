@@ -10,6 +10,7 @@ use crate::stack::{IfaceBinding, Stack, addr_score};
 use crate::storage::{BoundedVec, Slab};
 use crate::tcp::TcpSeqNumber;
 use crate::tcp::congestion::Controller as _;
+use crate::time::{Clock, Duration, Instant};
 #[cfg(feature = "async")]
 use crate::waker::WakerRegistration;
 use crate::wire::{IpAddr, ListenSocketAddr, SocketAddr};
@@ -21,12 +22,24 @@ define_handle! {
     TcpListenerHandle(crate::config::tcp_listener_index)
 }
 
+/// The shortest time a queued SYN is kept without a retransmission.
+const MIN_SYN_LIFETIME: Duration = Duration::from_secs(4);
+/// The longest time a queued SYN is kept without a retransmission.
+const MAX_SYN_LIFETIME: Duration = Duration::from_secs(128);
+/// How long a retransmitted SYN is kept, in multiples of the time since the previous
+/// one. A client that doubles its timeout can lose one retransmission: 2 + 4 < 8.
+const SYN_LIFETIME_FACTOR: u32 = 8;
+
 /// A SYN recorded in a listener's accept queue: the parsed handshake state
 /// needed to create the connection socket at accept time.
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[derive(Debug)]
 struct PendingSyn {
     tuple: Tuple,
+    /// When the SYN was last received.
+    received_at: Instant,
+    /// When the SYN is dropped from the queue.
+    expires_at: Instant,
     /// RCV.NXT: the remote's initial sequence number plus one.
     recv_next: TcpSeqNumber,
     /// SND.WND: the remote window advertised in the SYN (never scaled).
@@ -92,14 +105,16 @@ impl TcpListenerState {
     /// full queue the SYN is dropped silently, and the client retries. Nothing
     /// is ever transmitted in response. The SYN|ACK is sent by the socket the
     /// attempt is [`accept`](crate::tcp::TcpSocket::accept)ed into.
-    fn record_syn(&mut self, src_addr: &IpAddr, dst_addr: &IpAddr, repr: &TcpRepr) {
+    fn record_syn(&mut self, now: Instant, src_addr: &IpAddr, dst_addr: &IpAddr, repr: &TcpRepr) {
         debug_assert!(repr.control == TcpControl::Syn && repr.ack_number.is_none());
         let tuple = Tuple {
             local: SocketAddr::new(*dst_addr, repr.dst_port),
             remote: SocketAddr::new(*src_addr, repr.src_port),
         };
-        let syn = PendingSyn {
+        let mut syn = PendingSyn {
             tuple,
+            received_at: now,
+            expires_at: now + MIN_SYN_LIFETIME,
             recv_next: repr.seq_number + 1,
             // The window field of a SYN is never scaled.
             send_window: repr.window_len as usize,
@@ -117,6 +132,13 @@ impl TcpListenerState {
         };
 
         if let Some(entry) = self.queue.iter_mut().find(|s| s.tuple == tuple) {
+            let is_retransmission = entry.recv_next == syn.recv_next;
+            if is_retransmission {
+                let lifetime =
+                    ((now - entry.received_at) * SYN_LIFETIME_FACTOR).clamp(MIN_SYN_LIFETIME, MAX_SYN_LIFETIME);
+                // A duplicated packet must not shorten the lifetime.
+                syn.expires_at = entry.expires_at.max(now + lifetime);
+            }
             *entry = syn;
         } else {
             if self.queue.push(syn).is_err() {
@@ -131,6 +153,11 @@ impl TcpListenerState {
             #[cfg(feature = "async")]
             self.accept_waker.wake();
         }
+    }
+
+    /// Remove the queued SYNs whose client stopped retransmitting.
+    pub(crate) fn expire(&mut self, clock: &mut Clock) {
+        self.queue.retain(|syn| !clock.expired(syn.expires_at));
     }
 
     /// Remove the queued SYN an RST is aimed at, if any, returning whether one
@@ -166,6 +193,7 @@ impl TcpListenerState {
 /// left to the caller's RST fallback.
 pub(crate) fn process_listeners(
     listeners: &mut Slab<TcpListenerState, TCP_LISTENER_COUNT>,
+    now: Instant,
     iface: IfaceHandle,
     src_addr: &IpAddr,
     dst_addr: &IpAddr,
@@ -182,7 +210,7 @@ pub(crate) fn process_listeners(
                 }
             }
             if let Some((index, _)) = best {
-                listeners.get_mut(index).record_syn(src_addr, dst_addr, repr);
+                listeners.get_mut(index).record_syn(now, src_addr, dst_addr, repr);
                 true
             } else {
                 false
@@ -281,7 +309,8 @@ impl AcceptToken {
 /// an [`AcceptToken`]. Pass it to [`TcpSocket::accept`] to set up a socket for it.
 ///
 /// Connection attempts (SYN packets) are not answered (with a SYN|ACK packet)
-/// until a socket accepts them.
+/// until a socket accepts them. An attempt whose client stops retransmitting is
+/// dropped from the queue after a while.
 ///
 /// [`TcpSocket::accept`]: crate::tcp::TcpSocket::accept
 pub struct TcpListener<'a> {
