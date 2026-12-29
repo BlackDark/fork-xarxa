@@ -33,8 +33,11 @@ use crate::wire::{
 
 const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(120);
 
-/// How long to wait for an offer before sending another DISCOVER.
-const DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for an offer before sending another DISCOVER. Doubles every try, up
+/// to [`MAX_DISCOVER_TIMEOUT`].
+const INITIAL_DISCOVER_TIMEOUT: Duration = Duration::from_millis(500);
+/// The longest time to wait for an offer before sending another DISCOVER.
+const MAX_DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long to wait for an ACK before sending another REQUEST. Doubles every 2 tries.
 const INITIAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many REQUESTs to send before going back to discovery.
@@ -187,6 +190,8 @@ impl defmt::Format for DhcpLeaseOptions {
 struct DiscoverState {
     /// When to send next request
     retry_at: Instant,
+    /// How long the current try waits for an offer
+    timeout: Duration,
 }
 
 #[derive(Debug)]
@@ -711,20 +716,24 @@ impl IfaceState<'_> {
 
             match &mut client.state {
                 ClientState::Init | ClientState::Discovering(_) => {
-                    if let ClientState::Discovering(state) = &client.state
-                        && !clock.expired(state.retry_at)
-                    {
-                        return;
-                    }
+                    let timeout = match &client.state {
+                        ClientState::Discovering(state) if !clock.expired(state.retry_at) => return,
+                        ClientState::Discovering(state) => (state.timeout * 2).min(MAX_DISCOVER_TIMEOUT),
+                        _ => INITIAL_DISCOVER_TIMEOUT,
+                    };
 
                     let buf = match inner.alloc_obligation(&mut *self.driver) {
                         Ok(buf) => buf,
                         Err(blocked) => return held_back(blocked, clock),
                     };
                     debug!("DHCP send DISCOVER to {}", Ipv4Addr::BROADCAST);
-                    client.transaction_id = Client::random_transaction_id(inner);
+                    // Retries keep the transaction ID, to accept a late offer for an earlier one.
+                    if matches!(client.state, ClientState::Init) {
+                        client.transaction_id = Client::random_transaction_id(inner);
+                    }
                     client.state = ClientState::Discovering(DiscoverState {
-                        retry_at: clock.after(DISCOVER_TIMEOUT),
+                        retry_at: clock.after(timeout),
+                        timeout,
                     });
                     let buf = Client::build(
                         buf,
@@ -1130,7 +1139,7 @@ mod test {
 
         // First poll: DISCOVER, from 0.0.0.0 to broadcast.
         let deadline = stack.poll(at(0));
-        assert_eq!(deadline, at(10));
+        assert_eq!(deadline, at(0) + INITIAL_DISCOVER_TIMEOUT);
         assert_eq!(tx.borrow().len(), 1);
         let mut sent = parse_sent(&tx.borrow()[0]);
         assert_eq!(sent.src_ip, Ipv4Addr::UNSPECIFIED);
@@ -1368,7 +1377,7 @@ mod test {
         stack.poll(at(0));
         rx.borrow_mut()
             .push_back(reply(DhcpMessageType::Offer, XID + 1, OFFERED_IP, &ack_options()));
-        stack.poll(at(1));
+        stack.poll(at(0) + Duration::from_millis(100));
         assert_eq!(tx.borrow().len(), 1);
     }
 
@@ -1385,7 +1394,7 @@ mod test {
             OFFERED_IP,
             &ack_options(),
         ));
-        stack.poll(at(1));
+        stack.poll(at(0) + Duration::from_millis(100));
         assert_eq!(tx.borrow().len(), 1);
     }
 
@@ -1424,7 +1433,7 @@ mod test {
 
     /// Every link-up sends a DISCOVER right away, even mid-backoff: a DISCOVER
     /// spent on a down link never reached the wire, and waiting out its timeout
-    /// delays the lease by up to `DISCOVER_TIMEOUT` after the link comes up.
+    /// delays the lease by up to `MAX_DISCOVER_TIMEOUT` after the link comes up.
     #[test]
     fn test_link_up_discovers_at_once() {
         let (mut stack, _rx, tx, link) = bound_stack_with_link();
@@ -1440,9 +1449,9 @@ mod test {
         assert_eq!(message_type(&mut sent), DhcpMessageType::Discover);
 
         link.set(LinkState::Down);
-        stack.poll(at(5));
+        stack.poll(at(4) + Duration::from_millis(100));
         link.set(LinkState::Up);
-        stack.poll(at(6));
+        stack.poll(at(4) + Duration::from_millis(200));
         tx.borrow_mut()
             .retain_mut(|frame| EthernetFrame::new_unchecked(frame).ethertype() == EthernetProtocol::Ipv4);
         assert_eq!(
@@ -1719,28 +1728,59 @@ mod test {
         assert_eq!(packet.option(field::OPT_PARAMETER_REQUEST_LIST), Some(&[1, 3, 6][..]));
     }
 
+    #[test]
+    fn test_discover_backoff() {
+        let (mut stack, _rx, tx) = test_stack();
+        let mut now = at(0);
+        for timeout_ms in [500, 1000, 2000, 4000, 8000, 10_000, 10_000] {
+            tx.borrow_mut().clear();
+            let retry_at = now + Duration::from_millis(timeout_ms);
+            assert_eq!(stack.poll(now), retry_at);
+            assert_eq!(tx.borrow().len(), 1);
+            assert_discover(&tx.borrow()[0]);
+            now = retry_at;
+        }
+    }
+
+    #[test]
+    fn test_discover_transaction_id() {
+        let (mut stack, _rx, tx) = test_stack();
+        stack.poll(at(0));
+
+        // New transaction IDs are always `XID` in tests, so use another one to tell them apart.
+        let client = stack.ifaces.get_mut(IFACE.index()).dhcpv4.as_mut().unwrap();
+        client.transaction_id = XID + 1;
+
+        stack.poll(at(0) + INITIAL_DISCOVER_TIMEOUT);
+        assert_eq!(tx.borrow().len(), 2);
+        assert_eq!(assert_discover(&tx.borrow()[1]), XID + 1);
+
+        stack.iface(IFACE).restart_dhcpv4();
+        stack.poll(at(1));
+        assert_eq!(tx.borrow().len(), 3);
+        assert_eq!(assert_discover(&tx.borrow()[2]), XID);
+    }
+
     /// An OFFER answering a retransmitted DISCOVER is as good as one answering
     /// the first.
     #[test]
     fn test_discover_retransmit_offer_accepted() {
         let (mut stack, rx, tx) = test_stack();
         stack.poll(at(0));
-        stack.poll(at(1));
+        stack.poll(at(0) + Duration::from_millis(499));
         assert_eq!(tx.borrow().len(), 1);
-        stack.poll(at(9));
-        assert_eq!(tx.borrow().len(), 1);
-        stack.poll(at(10));
+        stack.poll(at(0) + Duration::from_millis(500));
         assert_eq!(tx.borrow().len(), 2);
         assert_discover(&tx.borrow()[1]);
-        stack.poll(at(11));
+        stack.poll(at(0) + Duration::from_millis(1499));
         assert_eq!(tx.borrow().len(), 2);
-        stack.poll(at(20));
+        stack.poll(at(0) + Duration::from_millis(1500));
         assert_eq!(tx.borrow().len(), 3);
         let xid = assert_discover(&tx.borrow()[2]);
 
         rx.borrow_mut()
             .push_back(reply(DhcpMessageType::Offer, xid, OFFERED_IP, &ack_options()));
-        stack.poll(at(20));
+        stack.poll(at(0) + Duration::from_millis(1500));
         assert_eq!(tx.borrow().len(), 4);
         assert_initial_request(&tx.borrow()[3], xid);
     }
@@ -1805,7 +1845,7 @@ mod test {
         // up, and the same poll sends a fresh DISCOVER.
         assert_eq!(stack.poll(at(49)), at(50));
         assert_eq!(tx.borrow().len(), 6);
-        assert_eq!(stack.poll(at(50)), at(50) + DISCOVER_TIMEOUT);
+        assert_eq!(stack.poll(at(50)), at(50) + INITIAL_DISCOVER_TIMEOUT);
         assert_eq!(tx.borrow().len(), 7);
         let new_xid = assert_discover(&tx.borrow()[6]);
         assert!(stack.iface(IFACE).dhcpv4_lease().is_none());
