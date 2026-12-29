@@ -929,8 +929,8 @@ mod test {
     use crate::driver::ChecksumOffload;
     use crate::driver::LinkState;
     use crate::iface::{IfaceHandle, Medium};
-    use crate::stack::Stack;
-    use crate::test_device::{Link, Queue, Sent, TestDevice};
+    use crate::stack::{POOL_RETRY_DELAY, Stack};
+    use crate::test_device::{Link, Queue, Room, Sent, TestDevice};
     use crate::wire::{
         ArpPacket, DhcpOpCode, ETHERNET_HEADER_LEN, EthernetAddress, EthernetFrame, EthernetProtocol, HardwareAddress,
         IpProtocol, Ipv4Packet,
@@ -957,7 +957,18 @@ mod test {
 
     /// [`test_stack`], with a device that claims to handle the given checksums itself.
     fn test_stack_with_checksum(checksum: ChecksumCapabilities) -> (Stack<'static>, Queue, Sent, Link) {
-        let driver = TestDevice::new(Medium::Ethernet).with_checksum(checksum);
+        test_stack_with_device(TestDevice::new(Medium::Ethernet).with_checksum(checksum))
+    }
+
+    /// [`test_stack`], also handing out control of how many more frames the device accepts.
+    fn test_stack_with_room() -> (Stack<'static>, Queue, Sent, Room) {
+        let driver = TestDevice::new(Medium::Ethernet);
+        let room = driver.room.clone();
+        let (stack, rx, tx, _link) = test_stack_with_device(driver);
+        (stack, rx, tx, room)
+    }
+
+    fn test_stack_with_device(driver: TestDevice) -> (Stack<'static>, Queue, Sent, Link) {
         let (rx, tx, link) = (driver.rx.clone(), driver.tx.clone(), driver.link.clone());
         let mut stack = Stack::new(crate::buffers::test_pool(), 1);
         let handle = driver.install(&mut stack, HardwareAddress::Ethernet(OUR_HW));
@@ -2070,5 +2081,148 @@ mod test {
         // Unicast renewals again: rebinding is over.
         assert_eq!(poll_quiet(&mut stack, &tx, ms(1_498_999)), ms(1_499_000));
         poll_renew(&mut stack, &tx, ms(1_499_000), SERVER_IP);
+    }
+
+    /// Drive the client to BOUND at `at(0)`, with the server's MAC known, so renewals go
+    /// straight out instead of parking on ARP. Returns T1 last.
+    fn bound_stack_with_room(options: &[DhcpOption<'_>]) -> (Stack<'static>, Sent, Room, Instant) {
+        let (mut stack, rx, tx, room) = test_stack_with_room();
+        stack.poll(at(0)); // DISCOVER
+        rx.borrow_mut()
+            .push_back(reply(DhcpMessageType::Offer, XID, OFFERED_IP, options));
+        stack.poll(at(0)); // REQUEST
+        rx.borrow_mut()
+            .push_back(reply(DhcpMessageType::Ack, XID, OFFERED_IP, options));
+        let renew_at = stack.poll(at(0));
+        // Added after the lease is applied: a new address clears the interface's
+        // neighbor cache.
+        stack
+            .neighbor_cache_mut()
+            .insert(
+                IFACE,
+                IpAddr::V4(SERVER_IP),
+                HardwareAddress::Ethernet(SERVER_HW),
+                T0 + Duration::MAX,
+            )
+            .unwrap();
+        (stack, tx, room, renew_at)
+    }
+
+    /// Poll a few times after `t` with a full device, while a message is due: nothing
+    /// goes out, and the stack doesn't ask to be polled again right away. Makes room
+    /// again and returns the time of the last poll.
+    fn poll_device_full(stack: &mut Stack<'_>, tx: &Sent, room: &Room, mut t: Instant) -> Instant {
+        const POLL_INTERVAL: Duration = Duration::from_secs(1);
+        room.set(Some(0));
+        for _ in 0..3 {
+            t += POLL_INTERVAL;
+            let deadline = poll_quiet(stack, tx, t);
+            assert!(deadline > t + POLL_INTERVAL, "busy polling at {}", t);
+        }
+        room.set(None);
+        t
+    }
+
+    /// Let the client send `count` messages without an answer, each once it is due. With
+    /// `device_full`, the device is full for a while whenever one is due. Returns how
+    /// long the client waits after each message.
+    fn unanswered_waits(
+        stack: &mut Stack<'_>,
+        tx: &Sent,
+        room: &Room,
+        count: usize,
+        device_full: bool,
+    ) -> Vec<Duration> {
+        let mut now = at(0);
+        let mut waits = Vec::new();
+        for _ in 0..count {
+            if device_full {
+                now = poll_device_full(stack, tx, room, now);
+            }
+            let before = tx.borrow().len();
+            let retry_at = stack.poll(now);
+            assert_eq!(tx.borrow().len(), before + 1, "expected one message at {}", now);
+            waits.push(retry_at - now);
+            now = retry_at;
+        }
+        waits
+    }
+
+    /// A DISCOVER the device has no room for doesn't count as a try: the client waits
+    /// as long after each one as if there had always been room.
+    #[test]
+    fn test_device_full_discover() {
+        let [with_room, device_full] = [false, true].map(|device_full| {
+            let (mut stack, _rx, tx, room) = test_stack_with_room();
+            let waits = unanswered_waits(&mut stack, &tx, &room, 4, device_full);
+            for frame in tx.borrow().iter() {
+                assert_discover(frame);
+            }
+            waits
+        });
+        assert_eq!(device_full, with_room);
+    }
+
+    /// The same for the REQUEST: all [`REQUEST_RETRIES`] go out before the client goes
+    /// back to discovery.
+    #[test]
+    fn test_device_full_request() {
+        let [with_room, device_full] = [false, true].map(|device_full| {
+            let (mut stack, rx, tx, room) = test_stack_with_room();
+            stack.poll(at(0));
+            tx.borrow_mut().clear();
+            rx.borrow_mut()
+                .push_back(reply(DhcpMessageType::Offer, XID, OFFERED_IP, &ack_options()));
+
+            let requests = usize::from(REQUEST_RETRIES);
+            let waits = unanswered_waits(&mut stack, &tx, &room, requests + 1, device_full);
+            let tx = tx.borrow();
+            for frame in &tx[..requests] {
+                assert_initial_request(frame, XID);
+            }
+            assert_discover(&tx[requests]);
+            waits
+        });
+        assert_eq!(device_full, with_room);
+    }
+
+    /// A renew REQUEST the device has no room for goes out once there is room, and the
+    /// next try is due half way from there to T2.
+    #[test]
+    fn test_device_full_renew() {
+        let (mut stack, tx, room, renew_at) = bound_stack_with_room(&ack_options());
+        // T1 and T2 are 50% and 87.5% of the 600 s lease.
+        let rebind_at = renew_at + Duration::from_secs(225);
+
+        let now = poll_device_full(&mut stack, &tx, &room, renew_at);
+        poll_renew(&mut stack, &tx, now, SERVER_IP);
+        assert_eq!(poll_quiet(&mut stack, &tx, now), now + (rebind_at - now) / 2);
+    }
+
+    /// The lease expires on time even if the device never had room for a renew REQUEST.
+    #[test]
+    fn test_device_full_expire() {
+        let (mut stack, tx, room, renew_at) = bound_stack_with_room(&ack_options());
+        room.set(Some(0));
+        assert_eq!(poll_quiet(&mut stack, &tx, renew_at), at(600));
+        assert!(stack.iface(IFACE).dhcpv4_lease().is_some());
+        poll_quiet(&mut stack, &tx, at(600));
+        assert!(stack.iface(IFACE).dhcpv4_lease().is_none());
+        assert!(ipv4_addrs(&mut stack).is_empty());
+    }
+
+    /// Nothing signals a freed packet buffer, so a DISCOVER that finds none asks to be
+    /// polled again soon, and goes out once there is one.
+    #[test]
+    fn test_no_buffer_discover() {
+        let (mut stack, _rx, tx) = test_stack();
+        let held: Vec<_> = core::iter::from_fn(|| stack.inner.buffers.alloc()).collect();
+        let retry_at = at(0) + POOL_RETRY_DELAY;
+        assert_eq!(poll_quiet(&mut stack, &tx, at(0)), retry_at);
+
+        drop(held);
+        stack.poll(retry_at);
+        assert_eq!(tx.borrow().len(), 1);
+        assert_discover(&tx.borrow()[0]);
     }
 }
