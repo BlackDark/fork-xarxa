@@ -5,6 +5,7 @@
 //! - TCP initial sequence numbers.
 //! - TCP timestamp random offsets.
 //! - IP fragmentation IDs
+//! - DHCPv4 transaction IDs and retry delays
 
 // In test builds the TCP initial sequence number is a fixed value, and without
 // sockets nothing needs random numbers at all, leaving the PRNG unused.
