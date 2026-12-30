@@ -356,6 +356,10 @@ impl Client {
         if let Some(max_lease_duration) = max_lease_duration {
             lease_duration = lease_duration.min(max_lease_duration);
         }
+        if lease_duration.is_zero() {
+            debug!("DHCP ignoring ACK because the lease duration is zero");
+            return None;
+        }
 
         // Cleanup the DNS servers list, keeping only unicasts/
         // TP-Link TD-W8970 sends 0.0.0.0 as second DNS server if there's only one configured :(
@@ -1918,6 +1922,49 @@ mod test {
         let lease = stack.iface(IFACE).dhcpv4_lease().cloned().unwrap();
         let want = &all[..DHCP_MAX_DNS_SERVER_COUNT.min(all.len())];
         assert_eq!(&lease.dns_servers[..], want);
+    }
+
+    const ZERO_LEASE_TIME: DhcpOption = DhcpOption {
+        kind: field::OPT_IP_LEASE_TIME,
+        data: &[0, 0, 0, 0],
+    };
+
+    /// An ACK for a lease of zero, sent so by the server or capped to it, is ignored: the
+    /// next REQUEST is due when it was.
+    #[test]
+    fn test_ack_zero_lease_ignored() {
+        let zero_cap = DhcpConfig {
+            max_lease_duration: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        for (config, options) in [
+            (
+                DhcpConfig::default(),
+                ack_options_with(field::OPT_IP_LEASE_TIME, ZERO_LEASE_TIME),
+            ),
+            (zero_cap, ack_options()),
+        ] {
+            let (mut stack, rx, tx, xid) = requesting_stack_with(config);
+            let retry_at = poll_quiet(&mut stack, &tx, at(0));
+
+            rx.borrow_mut()
+                .push_back(reply(DhcpMessageType::Ack, xid, OFFERED_IP, &options));
+            assert_eq!(poll_quiet(&mut stack, &tx, at(0)), retry_at);
+            assert!(stack.iface(IFACE).dhcpv4_lease().is_none());
+        }
+    }
+
+    /// An ACK for a lease of zero to a renew REQUEST leaves the current lease as it is.
+    #[test]
+    fn test_renew_ack_zero_lease_ignored() {
+        let (mut stack, rx, tx, xid) = renewing_stack_with(DhcpConfig::default());
+        let deadline = poll_quiet(&mut stack, &tx, at(32));
+
+        let options = ack_options_with(field::OPT_IP_LEASE_TIME, ZERO_LEASE_TIME);
+        rx.borrow_mut()
+            .push_back(reply(DhcpMessageType::Ack, xid, OFFERED_IP, &options));
+        assert_eq!(poll_quiet(&mut stack, &tx, at(32)), deadline);
+        assert!(stack.iface(IFACE).dhcpv4_lease().is_some());
     }
 
     /// T1 and T2 come from the server's options, if 0 < T1 < T2 < lease. If one
