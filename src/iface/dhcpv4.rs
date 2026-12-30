@@ -430,9 +430,10 @@ impl Client {
 
             // If only T2 is provided, then T1 will be set to be
             // whichever is smaller of the default (0.5 *
-            // duration_of_lease) or T2.
-            (None, Some(rebind_duration)) if rebind_duration < lease_duration => {
-                ((lease_duration / 2).min(rebind_duration), rebind_duration)
+            // duration_of_lease) or 4/7 of T2, the ratio of the
+            // defaults (0.5 / 0.875).
+            (None, Some(rebind_duration)) if !rebind_duration.is_zero() && rebind_duration < lease_duration => {
+                ((lease_duration / 2).min(rebind_duration / 7 * 4), rebind_duration)
             }
 
             // Use the defaults if the following order is not met:
@@ -1930,6 +1931,18 @@ mod test {
             kind: field::OPT_REBINDING_TIME_VALUE,
             data: &[0, 0, 0x02, 0x30], // 560 s
         };
+        const T2_BEFORE_DEFAULT: DhcpOption = DhcpOption {
+            kind: field::OPT_REBINDING_TIME_VALUE,
+            data: &[0, 0, 0x01, 0xa4], // 420 s
+        };
+        const T2_BEFORE_HALF_LEASE: DhcpOption = DhcpOption {
+            kind: field::OPT_REBINDING_TIME_VALUE,
+            data: &[0, 0, 0x01, 0x26], // 294 s
+        };
+        const T2_ZERO: DhcpOption = DhcpOption {
+            kind: field::OPT_REBINDING_TIME_VALUE,
+            data: &[0, 0, 0, 0],
+        };
         const T2_BEFORE_T1: DhcpOption = DhcpOption {
             kind: field::OPT_REBINDING_TIME_VALUE,
             data: &[0, 0, 0, 99], // 99 s
@@ -1943,6 +1956,9 @@ mod test {
             (&[T1, T2][..], 560 - 100),
             (&[T1], 475 - 100),
             (&[T2], 560 - 300),
+            (&[T2_BEFORE_DEFAULT], 420 - 240),
+            (&[T2_BEFORE_HALF_LEASE], 294 - 168),
+            (&[T2_ZERO], 525 - 300),
             (&[T2_AT_LEASE_END], 525 - 300),
             (&[T1, T2_BEFORE_T1], 525 - 300),
             (&[T1, T2_AT_LEASE_END], 525 - 300),
