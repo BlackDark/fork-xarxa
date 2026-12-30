@@ -356,6 +356,10 @@ impl Client {
         if let Some(max_lease_duration) = max_lease_duration {
             lease_duration = lease_duration.min(max_lease_duration);
         }
+        if lease_duration.is_zero() {
+            debug!("DHCP ignoring ACK because the lease duration is zero");
+            return None;
+        }
 
         // Cleanup the DNS servers list, keeping only unicasts/
         // TP-Link TD-W8970 sends 0.0.0.0 as second DNS server if there's only one configured :(
@@ -400,7 +404,7 @@ impl Client {
         // options. T1 defaults to (0.5 * duration_of_lease). T2
         // defaults to (0.875 * duration_of_lease).
         // When receiving T1 and T2, they must be in the order:
-        // T1 < T2 < lease_duration
+        // 0 < T1 < T2 < lease_duration
         let (renew_duration, rebind_duration) = match (
             packet
                 .option(field::OPT_RENEWAL_TIME_VALUE)
@@ -412,7 +416,9 @@ impl Client {
                 .map(Duration::from_secs),
         ) {
             (Some(renew_duration), Some(rebind_duration))
-                if renew_duration < rebind_duration && rebind_duration < lease_duration =>
+                if !renew_duration.is_zero()
+                    && renew_duration < rebind_duration
+                    && rebind_duration < lease_duration =>
             {
                 (renew_duration, rebind_duration)
             }
@@ -423,20 +429,21 @@ impl Client {
             // between T1 and the duration of the lease. If T1 is set to
             // the default (0.5 * duration_of_lease), then T2 will also
             // be set to the default (0.875 * duration_of_lease).
-            (Some(renew_duration), None) if renew_duration < lease_duration => (
+            (Some(renew_duration), None) if !renew_duration.is_zero() && renew_duration < lease_duration => (
                 renew_duration,
                 renew_duration + (lease_duration - renew_duration) / 4 * 3,
             ),
 
             // If only T2 is provided, then T1 will be set to be
             // whichever is smaller of the default (0.5 *
-            // duration_of_lease) or T2.
-            (None, Some(rebind_duration)) if rebind_duration < lease_duration => {
-                ((lease_duration / 2).min(rebind_duration), rebind_duration)
+            // duration_of_lease) or 4/7 of T2, the ratio of the
+            // defaults (0.5 / 0.875).
+            (None, Some(rebind_duration)) if !rebind_duration.is_zero() && rebind_duration < lease_duration => {
+                ((lease_duration / 2).min(rebind_duration / 7 * 4), rebind_duration)
             }
 
             // Use the defaults if the following order is not met:
-            // T1 < T2 < lease_duration
+            // 0 < T1 < T2 < lease_duration
             (_, _) => {
                 debug!("using default T1 and T2 values since the provided values are invalid");
                 (lease_duration / 2, lease_duration / 8 * 7)
@@ -1915,6 +1922,131 @@ mod test {
         let lease = stack.iface(IFACE).dhcpv4_lease().cloned().unwrap();
         let want = &all[..DHCP_MAX_DNS_SERVER_COUNT.min(all.len())];
         assert_eq!(&lease.dns_servers[..], want);
+    }
+
+    const ZERO_LEASE_TIME: DhcpOption = DhcpOption {
+        kind: field::OPT_IP_LEASE_TIME,
+        data: &[0, 0, 0, 0],
+    };
+
+    /// An ACK for a lease of zero, sent so by the server or capped to it, is ignored: the
+    /// next REQUEST is due when it was.
+    #[test]
+    fn test_ack_zero_lease_ignored() {
+        let zero_cap = DhcpConfig {
+            max_lease_duration: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        for (config, options) in [
+            (
+                DhcpConfig::default(),
+                ack_options_with(field::OPT_IP_LEASE_TIME, ZERO_LEASE_TIME),
+            ),
+            (zero_cap, ack_options()),
+        ] {
+            let (mut stack, rx, tx, xid) = requesting_stack_with(config);
+            let retry_at = poll_quiet(&mut stack, &tx, at(0));
+
+            rx.borrow_mut()
+                .push_back(reply(DhcpMessageType::Ack, xid, OFFERED_IP, &options));
+            assert_eq!(poll_quiet(&mut stack, &tx, at(0)), retry_at);
+            assert!(stack.iface(IFACE).dhcpv4_lease().is_none());
+        }
+    }
+
+    /// An ACK for a lease of zero to a renew REQUEST leaves the current lease as it is.
+    #[test]
+    fn test_renew_ack_zero_lease_ignored() {
+        let (mut stack, rx, tx, xid) = renewing_stack_with(DhcpConfig::default());
+        let deadline = poll_quiet(&mut stack, &tx, at(32));
+
+        let options = ack_options_with(field::OPT_IP_LEASE_TIME, ZERO_LEASE_TIME);
+        rx.borrow_mut()
+            .push_back(reply(DhcpMessageType::Ack, xid, OFFERED_IP, &options));
+        assert_eq!(poll_quiet(&mut stack, &tx, at(32)), deadline);
+        assert!(stack.iface(IFACE).dhcpv4_lease().is_some());
+    }
+
+    /// T1 and T2 come from the server's options, if 0 < T1 < T2 < lease. If one
+    /// is missing, it is derived from the other. If they are invalid, both come from the
+    /// 600 s lease.
+    #[test]
+    fn test_ack_renew_and_rebind_times() {
+        const T1: DhcpOption = DhcpOption {
+            kind: field::OPT_RENEWAL_TIME_VALUE,
+            data: &[0, 0, 0, 100], // 100 s
+        };
+        const T1_ZERO: DhcpOption = DhcpOption {
+            kind: field::OPT_RENEWAL_TIME_VALUE,
+            data: &[0, 0, 0, 0],
+        };
+        const T2: DhcpOption = DhcpOption {
+            kind: field::OPT_REBINDING_TIME_VALUE,
+            data: &[0, 0, 0x02, 0x30], // 560 s
+        };
+        const T2_BEFORE_DEFAULT: DhcpOption = DhcpOption {
+            kind: field::OPT_REBINDING_TIME_VALUE,
+            data: &[0, 0, 0x01, 0xa4], // 420 s
+        };
+        const T2_BEFORE_HALF_LEASE: DhcpOption = DhcpOption {
+            kind: field::OPT_REBINDING_TIME_VALUE,
+            data: &[0, 0, 0x01, 0x26], // 294 s
+        };
+        const T2_ZERO: DhcpOption = DhcpOption {
+            kind: field::OPT_REBINDING_TIME_VALUE,
+            data: &[0, 0, 0, 0],
+        };
+        const T2_BEFORE_T1: DhcpOption = DhcpOption {
+            kind: field::OPT_REBINDING_TIME_VALUE,
+            data: &[0, 0, 0, 99], // 99 s
+        };
+        const T2_AT_LEASE_END: DhcpOption = DhcpOption {
+            kind: field::OPT_REBINDING_TIME_VALUE,
+            data: &[0, 0, 0x02, 0x58], // 600 s
+        };
+
+        for (times, t1_to_t2) in [
+            (&[T1, T2][..], 560 - 100),
+            (&[T1], 475 - 100),
+            (&[T1_ZERO], 525 - 300),
+            (&[T1_ZERO, T2], 525 - 300),
+            (&[T2], 560 - 300),
+            (&[T2_BEFORE_DEFAULT], 420 - 240),
+            (&[T2_BEFORE_HALF_LEASE], 294 - 168),
+            (&[T2_ZERO], 525 - 300),
+            (&[T2_AT_LEASE_END], 525 - 300),
+            (&[T1, T2_BEFORE_T1], 525 - 300),
+            (&[T1, T2_AT_LEASE_END], 525 - 300),
+        ] {
+            let options = [&ack_options(), times].concat();
+            let (mut stack, rx, tx) = test_stack();
+            stack.poll(at(0)); // DISCOVER
+            rx.borrow_mut()
+                .push_back(reply(DhcpMessageType::Offer, XID, OFFERED_IP, &options));
+            stack.poll(at(0)); // REQUEST
+            rx.borrow_mut()
+                .push_back(reply(DhcpMessageType::Ack, XID, OFFERED_IP, &options));
+            let renew_at = poll_quiet(&mut stack, &tx, at(0));
+            // A long-lived neighbor entry for the server, so the renew REQUEST goes
+            // straight out instead of parking on ARP. Added after the lease is
+            // applied: a new address clears the interface's neighbor cache.
+            stack
+                .neighbor_cache_mut()
+                .insert(
+                    IFACE,
+                    IpAddr::V4(SERVER_IP),
+                    HardwareAddress::Ethernet(SERVER_HW),
+                    T0 + Duration::MAX,
+                )
+                .unwrap();
+
+            poll_renew(&mut stack, &tx, renew_at, SERVER_IP);
+            // The next try is due half way to T2.
+            assert_eq!(
+                poll_quiet(&mut stack, &tx, renew_at),
+                renew_at + Duration::from_secs(t1_to_t2) / 2
+            );
+        }
     }
 
     /// A router that isn't unicast is ignored: no default route is installed.
