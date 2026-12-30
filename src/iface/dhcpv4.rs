@@ -1917,6 +1917,67 @@ mod test {
         assert_eq!(&lease.dns_servers[..], want);
     }
 
+    /// T1 and T2 come from the server's options, if T1 < T2 < lease. If one is
+    /// missing, it is derived from the other. If they are invalid, both come from the
+    /// 600 s lease.
+    #[test]
+    fn test_ack_renew_and_rebind_times() {
+        const T1: DhcpOption = DhcpOption {
+            kind: field::OPT_RENEWAL_TIME_VALUE,
+            data: &[0, 0, 0, 100], // 100 s
+        };
+        const T2: DhcpOption = DhcpOption {
+            kind: field::OPT_REBINDING_TIME_VALUE,
+            data: &[0, 0, 0x02, 0x30], // 560 s
+        };
+        const T2_BEFORE_T1: DhcpOption = DhcpOption {
+            kind: field::OPT_REBINDING_TIME_VALUE,
+            data: &[0, 0, 0, 99], // 99 s
+        };
+        const T2_AT_LEASE_END: DhcpOption = DhcpOption {
+            kind: field::OPT_REBINDING_TIME_VALUE,
+            data: &[0, 0, 0x02, 0x58], // 600 s
+        };
+
+        for (times, t1_to_t2) in [
+            (&[T1, T2][..], 560 - 100),
+            (&[T1], 475 - 100),
+            (&[T2], 560 - 300),
+            (&[T2_AT_LEASE_END], 525 - 300),
+            (&[T1, T2_BEFORE_T1], 525 - 300),
+            (&[T1, T2_AT_LEASE_END], 525 - 300),
+        ] {
+            let options = [&ack_options(), times].concat();
+            let (mut stack, rx, tx) = test_stack();
+            stack.poll(at(0)); // DISCOVER
+            rx.borrow_mut()
+                .push_back(reply(DhcpMessageType::Offer, XID, OFFERED_IP, &options));
+            stack.poll(at(0)); // REQUEST
+            rx.borrow_mut()
+                .push_back(reply(DhcpMessageType::Ack, XID, OFFERED_IP, &options));
+            let renew_at = poll_quiet(&mut stack, &tx, at(0));
+            // A long-lived neighbor entry for the server, so the renew REQUEST goes
+            // straight out instead of parking on ARP. Added after the lease is
+            // applied: a new address clears the interface's neighbor cache.
+            stack
+                .neighbor_cache_mut()
+                .insert(
+                    IFACE,
+                    IpAddr::V4(SERVER_IP),
+                    HardwareAddress::Ethernet(SERVER_HW),
+                    T0 + Duration::MAX,
+                )
+                .unwrap();
+
+            poll_renew(&mut stack, &tx, renew_at, SERVER_IP);
+            // The next try is due half way to T2.
+            assert_eq!(
+                poll_quiet(&mut stack, &tx, renew_at),
+                renew_at + Duration::from_secs(t1_to_t2) / 2
+            );
+        }
+    }
+
     /// A router that isn't unicast is ignored: no default route is installed.
     #[test]
     fn test_ack_router_not_unicast() {
