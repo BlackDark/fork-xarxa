@@ -4135,6 +4135,7 @@ mod test {
     fn listener_deliver_to(stack: &mut Stack, dst_addr: Ipv4Addr, repr: &TcpRepr) -> bool {
         process_listeners(
             &mut stack.sockets.tcp_listeners,
+            Instant::ZERO,
             IfaceHandle::new(0),
             &IpAddr::from(REMOTE_ADDR),
             &IpAddr::from(dst_addr),
@@ -4423,6 +4424,7 @@ mod test {
     fn listener_deliver_on(stack: &mut Stack, iface: IfaceHandle, repr: &TcpRepr) -> bool {
         process_listeners(
             &mut stack.sockets.tcp_listeners,
+            Instant::ZERO,
             iface,
             &IpAddr::from(REMOTE_ADDR),
             &IpAddr::from(LOCAL_ADDR),

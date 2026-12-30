@@ -1700,12 +1700,17 @@ impl<'d> Stack<'d> {
     /// - Remove the expired routes and neighbor entries.
     /// - Deprecate the addresses whose preferred lifetime ran out.
     /// - Expire neighbor cache entries.
+    /// - Drop the queued SYNs whose client stopped retransmitting.
     fn expire(&mut self, clock: &mut Clock) {
         self.inner.routes.remove_expired(clock);
         #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
         self.inner.neighbor_cache.expire(clock);
         for (_, iface) in self.ifaces.iter_mut() {
             crate::iface::expire_preferred(&mut iface.ip_addrs, clock);
+        }
+        #[cfg(feature = "tcp-listener")]
+        for (_, listener) in self.sockets.tcp_listeners.iter_mut() {
+            listener.expire(clock);
         }
     }
 
@@ -2051,7 +2056,14 @@ impl<'d> Stack<'d> {
             // Nothing is replied, the handshake starts when the connection is
             // accepted.
             #[cfg(feature = "tcp-listener")]
-            if crate::tcp::process_listeners(&mut self.sockets.tcp_listeners, iface, &src_addr, &dst_addr, &tcp_repr) {
+            if crate::tcp::process_listeners(
+                &mut self.sockets.tcp_listeners,
+                now,
+                iface,
+                &src_addr,
+                &dst_addr,
+                &tcp_repr,
+            ) {
                 return;
             }
 
@@ -8920,6 +8932,84 @@ pub(crate) mod test {
             ipv4_packet(REMOTE_V4, OUR_V4, IpProtocol::Tcp, &segment),
         );
         assert!(stack.tcp_listener(listener).can_accept());
+    }
+
+    #[cfg(feature = "tcp-listener")]
+    fn syn_from(src_port: u16, seq_number: i32) -> Vec<u8> {
+        let mut segment = tcp_segment(REMOTE_V4.into(), src_port, OUR_V4.into(), 1234, true);
+        let mut tcp = TcpPacket::new_unchecked(&mut segment[..]);
+        tcp.set_seq_number(TcpSeqNumber(seq_number));
+        tcp.fill_checksum(&REMOTE_V4.into(), &OUR_V4.into());
+        ipv4_packet(REMOTE_V4, OUR_V4, IpProtocol::Tcp, &segment)
+    }
+
+    #[test]
+    #[cfg(feature = "tcp-listener")]
+    fn test_tcp_listener_abandoned_syns_expire() {
+        let (mut stack, rx, _tx) = test_stack(Medium::Ip);
+        let listener = stack.add_tcp_listener().unwrap();
+        stack.tcp_listener(listener).listen(1234).unwrap();
+        let at = |secs| Instant::ZERO + Duration::from_secs(secs);
+
+        for i in 0..crate::config::TCP_LISTENER_BACKLOG as u16 {
+            rx.borrow_mut().push_back(syn_from(50000 + i, 0));
+        }
+        assert_eq!(stack.poll(at(0)), at(4));
+        assert!(stack.tcp_listener(listener).can_accept());
+
+        rx.borrow_mut().push_back(syn_from(60000, 0));
+        assert_eq!(stack.poll(at(4)), at(8));
+        let token = stack.tcp_listener(listener).accept().unwrap();
+        assert_eq!(token.remote_addr().port, 60000);
+        assert!(!stack.tcp_listener(listener).can_accept());
+    }
+
+    /// Each queued SYN expires on its own, on every listener.
+    #[test]
+    #[cfg(feature = "tcp-listener")]
+    fn test_tcp_listener_syns_expire_separately() {
+        let (mut stack, rx, _tx) = test_stack(Medium::Ip);
+        let other = stack.add_tcp_listener().unwrap();
+        stack.tcp_listener(other).listen(4321).unwrap();
+        let listener = stack.add_tcp_listener().unwrap();
+        stack.tcp_listener(listener).listen(1234).unwrap();
+        let at = |secs| Instant::ZERO + Duration::from_secs(secs);
+
+        rx.borrow_mut().push_back(syn_from(50000, 0));
+        assert_eq!(stack.poll(at(0)), at(4));
+        rx.borrow_mut().push_back(syn_from(50001, 0));
+        assert_eq!(stack.poll(at(1)), at(4));
+
+        assert_eq!(stack.poll(at(4)), at(5));
+        let token = stack.tcp_listener(listener).accept().unwrap();
+        assert_eq!(token.remote_addr().port, 50001);
+        assert!(!stack.tcp_listener(listener).can_accept());
+    }
+
+    #[test]
+    #[cfg(feature = "tcp-listener")]
+    fn test_tcp_listener_syn_lifetime() {
+        let at = |secs| Instant::ZERO + Duration::from_secs(secs);
+        let exponential = [(0, 4), (1, 9), (3, 19), (7, 39), (15, 79), (31, 159), (63, 191)];
+        let linear = [(0, 4), (1, 9), (2, 10), (3, 11), (4, 12), (5, 13), (7, 23)];
+        let duplicated = [(0, 4), (1, 9), (3, 19), (3, 19)];
+
+        for schedule in [&exponential[..], &linear, &duplicated] {
+            let (mut stack, rx, _tx) = test_stack(Medium::Ip);
+            let listener = stack.add_tcp_listener().unwrap();
+            stack.tcp_listener(listener).listen(1234).unwrap();
+            for &(received_at, expires_at) in schedule {
+                rx.borrow_mut().push_back(syn_from(65000, 0));
+                assert_eq!(stack.poll(at(received_at)), at(expires_at));
+            }
+
+            // A new attempt from the same port starts over.
+            let (now, _) = schedule[schedule.len() - 1];
+            rx.borrow_mut().push_back(syn_from(65000, 1000));
+            assert_eq!(stack.poll(at(now)), at(now + 4));
+            stack.poll(at(now + 4));
+            assert!(!stack.tcp_listener(listener).can_accept());
+        }
     }
 
     /// TCP segments to a broadcast or multicast address are dropped before any
