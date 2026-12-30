@@ -884,8 +884,8 @@ impl<'d> Stack<'d> {
     /// [`StaticPool`](crate::StaticPool). The pool belongs to this stack alone.
     ///
     /// `random_seed` seeds the stack's PRNG, which picks TCP initial sequence
-    /// numbers and ephemeral ports. This should be random, or at least different
-    /// at every boot.
+    /// numbers, ephemeral ports and DHCPv4 retry delays. This should be random, or at
+    /// least different on every device and at every boot.
     pub fn new<P: Pool + 'static>(pool: &'static mut P, random_seed: u64) -> Self {
         let pool: &'static P = pool;
         Self::new_inner(Buffers::new(pool), pool.buf_capacity(), random_seed)
