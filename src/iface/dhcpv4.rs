@@ -400,7 +400,7 @@ impl Client {
         // options. T1 defaults to (0.5 * duration_of_lease). T2
         // defaults to (0.875 * duration_of_lease).
         // When receiving T1 and T2, they must be in the order:
-        // T1 < T2 < lease_duration
+        // 0 < T1 < T2 < lease_duration
         let (renew_duration, rebind_duration) = match (
             packet
                 .option(field::OPT_RENEWAL_TIME_VALUE)
@@ -412,7 +412,9 @@ impl Client {
                 .map(Duration::from_secs),
         ) {
             (Some(renew_duration), Some(rebind_duration))
-                if renew_duration < rebind_duration && rebind_duration < lease_duration =>
+                if !renew_duration.is_zero()
+                    && renew_duration < rebind_duration
+                    && rebind_duration < lease_duration =>
             {
                 (renew_duration, rebind_duration)
             }
@@ -423,7 +425,7 @@ impl Client {
             // between T1 and the duration of the lease. If T1 is set to
             // the default (0.5 * duration_of_lease), then T2 will also
             // be set to the default (0.875 * duration_of_lease).
-            (Some(renew_duration), None) if renew_duration < lease_duration => (
+            (Some(renew_duration), None) if !renew_duration.is_zero() && renew_duration < lease_duration => (
                 renew_duration,
                 renew_duration + (lease_duration - renew_duration) / 4 * 3,
             ),
@@ -437,7 +439,7 @@ impl Client {
             }
 
             // Use the defaults if the following order is not met:
-            // T1 < T2 < lease_duration
+            // 0 < T1 < T2 < lease_duration
             (_, _) => {
                 debug!("using default T1 and T2 values since the provided values are invalid");
                 (lease_duration / 2, lease_duration / 8 * 7)
@@ -1918,14 +1920,18 @@ mod test {
         assert_eq!(&lease.dns_servers[..], want);
     }
 
-    /// T1 and T2 come from the server's options, if T1 < T2 < lease. If one is
-    /// missing, it is derived from the other. If they are invalid, both come from the
+    /// T1 and T2 come from the server's options, if 0 < T1 < T2 < lease. If one
+    /// is missing, it is derived from the other. If they are invalid, both come from the
     /// 600 s lease.
     #[test]
     fn test_ack_renew_and_rebind_times() {
         const T1: DhcpOption = DhcpOption {
             kind: field::OPT_RENEWAL_TIME_VALUE,
             data: &[0, 0, 0, 100], // 100 s
+        };
+        const T1_ZERO: DhcpOption = DhcpOption {
+            kind: field::OPT_RENEWAL_TIME_VALUE,
+            data: &[0, 0, 0, 0],
         };
         const T2: DhcpOption = DhcpOption {
             kind: field::OPT_REBINDING_TIME_VALUE,
@@ -1955,6 +1961,8 @@ mod test {
         for (times, t1_to_t2) in [
             (&[T1, T2][..], 560 - 100),
             (&[T1], 475 - 100),
+            (&[T1_ZERO], 525 - 300),
+            (&[T1_ZERO, T2], 525 - 300),
             (&[T2], 560 - 300),
             (&[T2_BEFORE_DEFAULT], 420 - 240),
             (&[T2_BEFORE_HALF_LEASE], 294 - 168),
