@@ -331,6 +331,7 @@ impl Client {
         packet: &DhcpPacket<'_>,
         max_lease_duration: Option<Duration>,
         server: DhcpServerInfo,
+        rand: &mut Rand,
     ) -> Option<(DhcpLease, Instant, Instant, Instant)> {
         let subnet_mask = match packet.option(field::OPT_SUBNET_MASK).and_then(parse_ipv4) {
             Some(subnet_mask) => subnet_mask,
@@ -449,8 +450,11 @@ impl Client {
                 (lease_duration / 2, lease_duration / 8 * 7)
             }
         };
-        let renew_at = now + renew_duration;
-        let rebind_at = now + rebind_duration;
+        // RFC 2131 §4.4.5 asks for some random fuzz on T1 and T2, so that clients don't
+        // all renew together. Moving both by the same amount keeps them in order.
+        let fuzz = random_up_to(renew_duration / 8, rand);
+        let renew_at = now + (renew_duration - fuzz);
+        let rebind_at = now + (rebind_duration - fuzz);
         let expires_at = now + lease_duration;
 
         Some((lease, renew_at, rebind_at, expires_at))
@@ -656,7 +660,7 @@ impl IfaceState<'_> {
             }
             (ClientState::Requesting(state), DhcpMessageType::Ack) => {
                 let Some((lease, renew_at, rebind_at, expires_at)) =
-                    Client::parse_ack(now, &packet, max_lease_duration, state.server)
+                    Client::parse_ack(now, &packet, max_lease_duration, state.server, &mut inner.rand)
                 else {
                     return;
                 };
@@ -672,7 +676,7 @@ impl IfaceState<'_> {
             }
             (ClientState::Renewing(state), DhcpMessageType::Ack) => {
                 let Some((lease, renew_at, rebind_at, expires_at)) =
-                    Client::parse_ack(now, &packet, max_lease_duration, state.lease.server)
+                    Client::parse_ack(now, &packet, max_lease_duration, state.lease.server, &mut inner.rand)
                 else {
                     return;
                 };
@@ -920,8 +924,12 @@ impl IfaceState<'_> {
 /// Vary `timeout` by up to a quarter either way, so that clients that start together
 /// don't keep retrying together. RFC 2131 §4.1 requires this.
 fn randomize(timeout: Duration, rand: &mut Rand) -> Duration {
-    let spread = (timeout / 2).as_millis();
-    timeout - timeout / 4 + Duration::from_millis(rand.rand_u32() % (spread + 1))
+    timeout - timeout / 4 + random_up_to(timeout / 2, rand)
+}
+
+/// A random duration from zero to `max`, both included.
+fn random_up_to(max: Duration, rand: &mut Rand) -> Duration {
+    Duration::from_millis(rand.rand_u32() % (max.as_millis() + 1))
 }
 
 /// A message that is due can't go out now. Have the stack polled again for it,
@@ -1001,6 +1009,17 @@ mod test {
     fn assert_randomized(wait: Duration, timeout: Duration) {
         let range = timeout * 3 / 4..=timeout * 5 / 4;
         assert!(range.contains(&wait), "{} is not within a quarter of {}", wait, timeout);
+    }
+
+    /// Check that the client renews at `t1` after the ACK, or up to an eighth earlier.
+    fn assert_fuzzed(renew_after: Duration, t1: Duration) {
+        let range = t1 * 7 / 8..=t1;
+        assert!(
+            range.contains(&renew_after),
+            "{} is not just before {}",
+            renew_after,
+            t1
+        );
     }
 
     /// A server reply as a whole Ethernet frame, unicast to our MAC and to `dst_ip`.
@@ -1319,12 +1338,16 @@ mod test {
         assert_eq!(tx.borrow().len(), 3); // the ARP reply
 
         // Nothing happens before T1.
-        assert_eq!(stack.poll(at(31)), at(32));
-        assert_eq!(tx.borrow().len(), 3);
+        let renew_at = stack.poll(at(3));
+        assert_fuzzed(renew_at - at(2), Duration::from_secs(30));
+        assert_eq!(
+            poll_quiet(&mut stack, &tx, renew_at - Duration::from_millis(1)),
+            renew_at
+        );
 
         // At T1 a REQUEST is unicast to the server, from the leased address, with
         // the leased address in ciaddr and no requested-ip or server-id options.
-        stack.poll(at(32));
+        stack.poll(renew_at);
         assert_eq!(tx.borrow().len(), 4);
         let mut sent = parse_sent(&tx.borrow()[3]);
         assert_eq!(sent.src_ip, OFFERED_IP);
@@ -1346,7 +1369,7 @@ mod test {
         stack.poll(at(33));
         assert_eq!(stack.iface(IFACE).config_generation(), generation);
         assert!(stack.iface(IFACE).dhcpv4_lease().is_some());
-        assert_eq!(stack.poll(at(34)), at(63));
+        assert_fuzzed(stack.poll(at(34)) - at(33), Duration::from_secs(30));
     }
 
     #[test]
@@ -1661,7 +1684,7 @@ mod test {
         requesting_stack_with(DhcpConfig::default())
     }
 
-    /// Exactly [`test_renew`]'s setup, up to the renew REQUEST at T1 (32 s):
+    /// Exactly [`test_renew`]'s setup, up to the renew REQUEST at 32 s, the latest T1:
     /// a lease capped at 60 s, the server's MAC learned from an ARP request.
     /// Returns the xid of the renew REQUEST.
     fn renewing_stack_with(mut config: DhcpConfig) -> (Stack<'static>, Queue, Sent, u32) {
@@ -1835,11 +1858,11 @@ mod test {
         assert_ne!(waits[0], waits[1], "equal timeouts must give different waits");
 
         // An ACK after the retransmits still binds. The 600 s lease starts now,
-        // so the next poll is due at T1, 300 s from now.
+        // so the next poll is due at T1, up to 300 s from now.
         rx.borrow_mut()
             .push_back(reply(DhcpMessageType::Ack, xid, OFFERED_IP, &ack_options()));
-        let renew_at = now + Duration::from_secs(300);
-        assert_eq!(stack.poll(now), renew_at);
+        let renew_at = stack.poll(now);
+        assert_fuzzed(renew_at - now, Duration::from_secs(300));
         assert_eq!(tx.borrow().len(), 5);
         let lease = stack.iface(IFACE).dhcpv4_lease().cloned().unwrap();
         assert_eq!(lease.address, Ipv4Cidr::new(OFFERED_IP, 24));
@@ -2016,8 +2039,8 @@ mod test {
         assert!(stack.routes().default_ipv4_route().is_none());
     }
 
-    /// The lease time option is taken as is: a 598 s lease renews after 299 s
-    /// and expires after 598 s.
+    /// The lease time option is taken as is: a 598 s lease renews after 299 s at the
+    /// latest and expires after 598 s.
     #[test]
     fn test_ack_lease_duration() {
         let options = ack_options_with(
@@ -2053,10 +2076,14 @@ mod test {
             )
             .unwrap();
 
-        // T1 is half the lease: 299 s after the ACK.
-        assert_eq!(stack.poll(at(3)), at(2 + 299));
-        assert_eq!(poll_quiet(&mut stack, &tx, at(300)), at(301));
-        poll_renew(&mut stack, &tx, at(301), SERVER_IP);
+        // T1 is half the lease: up to 299 s after the ACK.
+        let renew_at = stack.poll(at(3));
+        assert_fuzzed(renew_at - at(2), Duration::from_secs(299));
+        assert_eq!(
+            poll_quiet(&mut stack, &tx, renew_at - Duration::from_millis(1)),
+            renew_at
+        );
+        poll_renew(&mut stack, &tx, renew_at, SERVER_IP);
 
         // Unanswered, the lease expires 598 s after the ACK, not a second before.
         let mut t = 302;
@@ -2071,11 +2098,11 @@ mod test {
     }
 
     /// The renew and rebind retransmission schedule of RFC 2131 §4.4.5: a
-    /// 1000 s lease bound at 0 has T1 = 500 and T2 = 875. Renew REQUESTs are
-    /// unicast to the server at T1 and then after half the time left to T2, no
-    /// less than 60 s apart, and never past T2. From T2 on the REQUESTs are
-    /// broadcast, after half the time left to expiry, again no less than 60 s
-    /// apart.
+    /// 1000 s lease bound at 0 has T1 = 500 and T2 = 875, both moved earlier by
+    /// the same random fuzz. Renew REQUESTs are unicast to the server at T1 and
+    /// then after half the time left to T2, no less than 60 s apart, and never
+    /// past T2. From T2 on the REQUESTs are broadcast, after half the time left
+    /// to expiry, again no less than 60 s apart.
     #[test]
     fn test_renew_rebind_retransmit_schedule() {
         let options = ack_options_with(
@@ -2095,7 +2122,10 @@ mod test {
         stack.poll(at(0));
         rx.borrow_mut()
             .push_back(reply(DhcpMessageType::Ack, XID, OFFERED_IP, &options));
-        assert_eq!(stack.poll(at(0)), at(500));
+        let renew_at = stack.poll(at(0));
+        assert_fuzzed(renew_at - at(0), Duration::from_secs(500));
+        let fuzz = at(500) - renew_at;
+        let fuzzed = |millis| ms(millis) - fuzz;
         assert_eq!(tx.borrow().len(), 2);
         assert!(stack.iface(IFACE).dhcpv4_lease().is_some());
         // A long-lived neighbor entry for the server, so the renew REQUESTs go
@@ -2112,37 +2142,71 @@ mod test {
             .unwrap();
 
         // First renew attempt at T1.
-        assert_eq!(poll_quiet(&mut stack, &tx, ms(499_000)), ms(500_000));
-        poll_renew(&mut stack, &tx, ms(500_000), SERVER_IP);
+        assert_eq!(poll_quiet(&mut stack, &tx, fuzzed(499_000)), fuzzed(500_000));
+        poll_renew(&mut stack, &tx, fuzzed(500_000), SERVER_IP);
         // Next renew attempt half way to T2: 500 + 375 / 2.
-        assert_eq!(poll_quiet(&mut stack, &tx, ms(687_000)), ms(687_500));
-        poll_renew(&mut stack, &tx, ms(687_500), SERVER_IP);
+        assert_eq!(poll_quiet(&mut stack, &tx, fuzzed(687_000)), fuzzed(687_500));
+        poll_renew(&mut stack, &tx, fuzzed(687_500), SERVER_IP);
         // Half way again: 687.5 + 187.5 / 2.
-        assert_eq!(poll_quiet(&mut stack, &tx, ms(781_000)), ms(781_250));
-        poll_renew(&mut stack, &tx, ms(781_250), SERVER_IP);
+        assert_eq!(poll_quiet(&mut stack, &tx, fuzzed(781_000)), fuzzed(781_250));
+        poll_renew(&mut stack, &tx, fuzzed(781_250), SERVER_IP);
         // Half of the 93.75 s left is under the 60 s minimum: 60 s later.
-        assert_eq!(poll_quiet(&mut stack, &tx, ms(841_000)), ms(841_250));
-        poll_renew(&mut stack, &tx, ms(841_250), SERVER_IP);
+        assert_eq!(poll_quiet(&mut stack, &tx, fuzzed(841_000)), fuzzed(841_250));
+        poll_renew(&mut stack, &tx, fuzzed(841_250), SERVER_IP);
         // 60 s from here is past T2, so there are no more renews before T2.
-        assert_eq!(poll_quiet(&mut stack, &tx, ms(874_000)), ms(875_000));
-        assert_eq!(poll_quiet(&mut stack, &tx, ms(874_999)), ms(875_000));
+        assert_eq!(poll_quiet(&mut stack, &tx, fuzzed(874_000)), fuzzed(875_000));
+        assert_eq!(poll_quiet(&mut stack, &tx, fuzzed(874_999)), fuzzed(875_000));
         // First rebind attempt at T2, broadcast.
-        poll_renew(&mut stack, &tx, ms(875_000), Ipv4Addr::BROADCAST);
-        // Next rebind attempt half way to expiry: 875 + 125 / 2.
-        assert_eq!(poll_quiet(&mut stack, &tx, ms(937_000)), ms(937_500));
-        poll_renew(&mut stack, &tx, ms(937_500), Ipv4Addr::BROADCAST);
-        // Half of the 62.5 s left is under the minimum: 60 s later.
-        assert_eq!(poll_quiet(&mut stack, &tx, ms(997_000)), ms(997_500));
-        let xid = poll_renew(&mut stack, &tx, ms(997_500), Ipv4Addr::BROADCAST);
+        let rebind_at = fuzzed(875_000);
+        poll_renew(&mut stack, &tx, rebind_at, Ipv4Addr::BROADCAST);
+        // Next rebind attempt half way to expiry.
+        let second_rebind_at = rebind_at + (at(1000) - rebind_at) / 2;
+        assert_eq!(
+            poll_quiet(&mut stack, &tx, second_rebind_at - Duration::from_millis(1)),
+            second_rebind_at
+        );
+        poll_renew(&mut stack, &tx, second_rebind_at, Ipv4Addr::BROADCAST);
+        // Half of the time left is under the minimum: 60 s later.
+        let third_rebind_at = second_rebind_at + Duration::from_secs(60);
+        assert_eq!(
+            poll_quiet(&mut stack, &tx, third_rebind_at - Duration::from_millis(1)),
+            third_rebind_at
+        );
+        let xid = poll_renew(&mut stack, &tx, third_rebind_at, Ipv4Addr::BROADCAST);
         assert!(stack.iface(IFACE).dhcpv4_lease().is_some());
 
-        // An ACK just before expiry renews the lease from now: T1 = 999 + 500.
+        // An ACK just before expiry renews the lease from now, with a new fuzz on T1.
         rx.borrow_mut()
             .push_back(reply(DhcpMessageType::Ack, xid, OFFERED_IP, &options));
-        assert_eq!(stack.poll(ms(999_000)), ms(999_000 + 500_000));
+        let renew_at = stack.poll(at(999));
+        assert_fuzzed(renew_at - at(999), Duration::from_secs(500));
+        assert_ne!(at(999 + 500) - renew_at, fuzz, "each lease must get its own fuzz");
         assert!(stack.iface(IFACE).dhcpv4_lease().is_some());
         // Unicast renewals again: rebinding is over.
-        assert_eq!(poll_quiet(&mut stack, &tx, ms(1_498_999)), ms(1_499_000));
-        poll_renew(&mut stack, &tx, ms(1_499_000), SERVER_IP);
+        assert_eq!(
+            poll_quiet(&mut stack, &tx, renew_at - Duration::from_millis(1)),
+            renew_at
+        );
+        poll_renew(&mut stack, &tx, renew_at, SERVER_IP);
+    }
+
+    #[test]
+    fn test_renew_fuzz_covers_range() {
+        // The server sets T1, well below half of the 600 s lease.
+        let mut options = ack_options();
+        options.push(DhcpOption {
+            kind: field::OPT_RENEWAL_TIME_VALUE,
+            data: &[0, 0, 0, 8], // 8 s
+        });
+        let (mut stack, rx, _tx, xid) = requesting_stack();
+        let renew_after: Vec<_> = (0..10_000)
+            .map(|_| {
+                rx.borrow_mut()
+                    .push_back(reply(DhcpMessageType::Ack, xid, OFFERED_IP, &options));
+                stack.poll(at(0)) - at(0)
+            })
+            .collect();
+        assert_eq!(renew_after.iter().min(), Some(&Duration::from_secs(7)));
+        assert_eq!(renew_after.iter().max(), Some(&Duration::from_secs(8)));
     }
 }
